@@ -77,13 +77,15 @@ def reset_tts_state():
     without this fixture one test's `tts.load()` would leave the model
     "loaded" for every test that runs after it.
     """
-    from adjutantvoice import engine, tts
+    from adjutantvoice import engine, ov_tts, tts
 
     engine.unload()
     tts.unload()
+    ov_tts.unload()
     yield
     engine.unload()
     tts.unload()
+    ov_tts.unload()
 
 
 @pytest.fixture(autouse=True)
@@ -97,6 +99,7 @@ def in_process_engine(monkeypatch):
     from adjutantvoice.config import settings
 
     monkeypatch.setattr(settings, "idle_unload_seconds", 0)
+    monkeypatch.setattr(settings, "backend", "torch")
 
 
 @pytest.fixture

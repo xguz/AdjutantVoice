@@ -22,21 +22,20 @@ from __future__ import annotations
 import io
 import logging
 import multiprocessing
-import sys
 import threading
 import time
 from pathlib import Path
 from typing import Optional
 
+from adjutantvoice import backends
 from adjutantvoice.config import settings
 
 logger = logging.getLogger(__name__)
 
 
 def _tts():
-    from adjutantvoice import tts
-
-    return tts
+    """The in-process TTS module for ``settings.backend`` (tts or ov_tts)."""
+    return backends.tts_module()
 
 
 def _use_worker() -> bool:
@@ -236,10 +235,10 @@ def unload() -> None:
             _idle_timer = None
         _stop()
         _started = False
-    # Only touch tts if this process loaded it (in-process mode); importing it
+    # Only unload backends this process loaded (in-process mode); importing one
     # here would pull torch into a worker-mode server just to shut down.
-    if "adjutantvoice.tts" in sys.modules:
-        _tts().unload()
+    for module in backends.loaded_modules():
+        module.unload()
 
 
 def is_loaded() -> bool:

@@ -35,6 +35,12 @@ class Settings(BaseSettings):
     device: str = "cuda:0"
     dtype: str = "float16"              # "float16" | "bfloat16" | "float32"
     num_step: int = 32                  # OmniVoice decoding steps; lower = faster, rougher
+
+    # Inference backend: "torch" (PyTorch, uses device/dtype above) or
+    # "openvino" (no PyTorch at runtime; run `av openvino export` once first).
+    backend: str = "torch"
+    openvino_device: str = "GPU"        # OpenVINO device: "GPU", "CPU", ...
+    openvino_dir: Path = Path.home() / ".adjutantvoice" / "openvino"
     idle_unload_seconds: int = 0        # free model weights after this long unused; 0 = never
     # Worker mode only (idle_unload_seconds > 0):
     worker_timeout_seconds: int = 240   # max time per request, incl. worker start; 0 = no limit

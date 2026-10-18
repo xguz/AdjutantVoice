@@ -30,6 +30,10 @@ dev = [
     "httpx",       # required by fastmcp's own transport internals
     "httpx2",      # preferred by starlette.testclient (avoids deprecation warning)
 ]
+openvino = [
+    "openvino",    # AV_BACKEND=openvino (see `av openvino export`)
+    "tokenizers",
+]
 
 [project.scripts]
 av            = "adjutantvoice.cli:app"

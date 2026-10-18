@@ -29,6 +29,9 @@ error (`extra="ignore"`).
 | `device` | `AV_DEVICE` | `cuda:0` | Torch device string for model placement. |
 | `dtype` | `AV_DTYPE` | `float16` | One of `float16`, `bfloat16`, `float32`. Unrecognized values silently fall back to `float16` (see `tts.py` / `voice.py`). |
 | `num_step` | `AV_NUM_STEP` | `32` | OmniVoice iterative decoding steps per generation. Lower is proportionally faster with somewhat rougher audio (16 ≈ 2× faster). |
+| `backend` | `AV_BACKEND` | `torch` | `torch` runs OmniVoice on PyTorch (`device` / `dtype` apply). `openvino` runs a PyTorch-free port on OpenVINO; run `av openvino export` once first (needs `pip install adjutantvoice[openvino]`). See [OPENVINO.md](OPENVINO.md). |
+| `openvino_device` | `AV_OPENVINO_DEVICE` | `GPU` | OpenVINO device for `backend=openvino`: `GPU` (Intel GPU), `CPU`, ... |
+| `openvino_dir` | `AV_OPENVINO_DIR` | `~/.adjutantvoice/openvino` | Where `av openvino export` writes the models, tokenizer, voices and compiled-model cache. |
 | `speak_gap_seconds` | `AV_SPEAK_GAP_SECONDS` | `2.0` | Pause between back-to-back `tts_speak` clips. Concurrent `tts_speak` calls play one at a time, in the order they arrived; a clip requested after the previous one ended more than this long ago plays immediately. |
 | `worker_timeout_seconds` | `AV_WORKER_TIMEOUT_SECONDS` | `240` | Worker mode only. Maximum time for one request, including starting the worker if needed. On timeout the worker is killed and the request fails with an error, instead of hanging until the MCP client gives up. `0` = no limit. |
 | `min_available_memory_gb` | `AV_MIN_AVAILABLE_MEMORY_GB` | `0` | Worker mode only. Refuse to start the worker (with an error saying how much memory is free) when less than this much physical memory is available, rather than letting it page the machine to a halt. `0` = no check. |

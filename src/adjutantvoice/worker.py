@@ -39,9 +39,10 @@ def main(conn, voice_clone_path=None) -> None:
     sys.stdout = sys.stderr
     logging.basicConfig(level=logging.INFO, format="[av-worker] %(message)s")
 
-    from adjutantvoice import tts
+    from adjutantvoice.backends import tts_module
 
     try:
+        tts = tts_module()
         tts.load(voice_clone_path)
     except BaseException as exc:
         _send_error(conn, exc)

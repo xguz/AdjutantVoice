@@ -341,6 +341,47 @@ def voice_create_clone(
 
 
 # ---------------------------------------------------------------------------
+# openvino sub-app
+# ---------------------------------------------------------------------------
+
+openvino_app = typer.Typer(
+    help="OpenVINO backend: run the model without PyTorch (Intel GPU/CPU).",
+    no_args_is_help=True,
+    rich_help_panel="Integrations",
+)
+app.add_typer(openvino_app, name="openvino", rich_help_panel="Integrations")
+
+
+@openvino_app.command(
+    "export",
+    epilog=(
+        "Examples:\n\n"
+        "  av openvino export\n\n"
+        "  av openvino export --output D:\\models\\adjutantvoice-openvino"
+    ),
+)
+def openvino_export(
+    output: Optional[Path] = typer.Option(
+        None, "--output", "-o", help="Where to write the exported model. Defaults to AV_OPENVINO_DIR (~/.adjutantvoice/openvino)."
+    ),
+):
+    """
+    Export the model and voice clones for AV_BACKEND=openvino.
+
+    Run once after installing (it uses PyTorch and takes about a minute), and
+    again after creating a new voice clone or updating omnivoice. Requires
+    `pip install adjutantvoice[openvino]`.
+    """
+    import logging
+
+    logging.basicConfig(level=logging.INFO, format="%(message)s")
+    from adjutantvoice.openvino_export import export
+
+    out = export(output)
+    typer.echo(f"OpenVINO model written to: {out}\nSet AV_BACKEND=openvino to use it.")
+
+
+# ---------------------------------------------------------------------------
 # install sub-app
 # ---------------------------------------------------------------------------
 
