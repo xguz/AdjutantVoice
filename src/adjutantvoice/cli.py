@@ -340,6 +340,18 @@ def voice_create_clone(
     typer.echo(f"Voice clone saved to: {saved}")
 
 
+@app.command(rich_help_panel="Integrations")
+def tray():
+    """
+    Show a system-tray icon to pause, mute, skip and set the volume of spoken
+    messages (tts_speak). Needs `pip install adjutantvoice[tray]` and a running
+    MCP server (`av mcp start`).
+    """
+    from adjutantvoice.tray import main
+
+    main()
+
+
 # ---------------------------------------------------------------------------
 # openvino sub-app
 # ---------------------------------------------------------------------------

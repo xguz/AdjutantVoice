@@ -1,0 +1,222 @@
+"""
+System-tray controller for AdjutantVoice playback (``av tray``).
+
+Talks to the running MCP server's /control endpoints, so it keeps working
+(and shows the server as down) while the server restarts. Left-click toggles
+pause; the menu has skip, clear, mute, volume presets, recent messages to
+replay, the control page, and — on Windows — restarting the server task.
+
+Needs ``pip install adjutantvoice[tray]`` (pystray, Pillow).
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import subprocess
+import sys
+import threading
+import urllib.error
+import urllib.request
+import webbrowser
+from pathlib import Path
+from typing import Optional
+
+from adjutantvoice.config import settings
+
+logger = logging.getLogger(__name__)
+
+VOLUME_PRESETS = (10, 25, 50, 75, 100)
+COLORS = {  # state -> (fill, mark)
+    "idle": ("#2f6fde", None),
+    "speaking": ("#1f9d55", "waves"),
+    "paused": ("#c27c0e", "pause"),
+    "muted": ("#6b7280", "cross"),
+    "down": ("#c43d3d", "bang"),
+}
+STATE_LABELS = {"idle": "idle", "speaking": "speaking", "paused": "paused",
+                "muted": "muted", "down": "server not reachable"}
+
+
+class ControlClient:
+    def __init__(self, base_url: str):
+        self.base_url = base_url.rstrip("/")
+
+    def status(self) -> Optional[dict]:
+        try:
+            with urllib.request.urlopen(f"{self.base_url}/control/status", timeout=2) as r:
+                return json.load(r)
+        except (OSError, ValueError):
+            return None
+
+    def post(self, action: str, body: Optional[dict] = None) -> Optional[dict]:
+        req = urllib.request.Request(
+            f"{self.base_url}/control/{action}", method="POST",
+            data=json.dumps(body).encode() if body is not None else None,
+            headers={"X-AdjutantVoice": "1", "Content-Type": "application/json"},
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=5) as r:
+                return json.load(r)
+        except (OSError, ValueError):
+            logger.warning("Control action %s failed", action)
+            return None
+
+
+def state_of(status: Optional[dict]) -> str:
+    return status["state"] if status else "down"
+
+
+def tooltip(status: Optional[dict]) -> str:
+    """Tray tooltip, kept under Windows' 128-character limit."""
+    text = f"AdjutantVoice: {STATE_LABELS[state_of(status)]}"
+    if status:
+        if status["queue"]:
+            text += f", {len(status['queue'])} queued"
+        text += f", volume {round(status['volume'] * 100)}%"
+        if status["current"]:
+            text += f"\n“{status['current']['text'][:60]}”"
+    return text[:127]
+
+
+def icon_image(state: str, size: int = 64):
+    """A coloured disc with a small mark per state, drawn with Pillow."""
+    from PIL import Image, ImageDraw
+
+    fill, mark = COLORS[state]
+    img = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+    d = ImageDraw.Draw(img)
+    d.ellipse((2, 2, size - 3, size - 3), fill=fill)
+    w = max(3, size // 12)
+    c = size // 2
+    white = (255, 255, 255, 255)
+    if mark == "pause":
+        d.rectangle((c - 3 * w, c - 4 * w, c - w, c + 4 * w), fill=white)
+        d.rectangle((c + w, c - 4 * w, c + 3 * w, c + 4 * w), fill=white)
+    elif mark == "cross":
+        d.line((c - 4 * w, c - 4 * w, c + 4 * w, c + 4 * w), fill=white, width=w)
+        d.line((c - 4 * w, c + 4 * w, c + 4 * w, c - 4 * w), fill=white, width=w)
+    elif mark == "bang":
+        d.rectangle((c - w, c - 5 * w, c + w, c + w), fill=white)
+        d.rectangle((c - w, c + 3 * w, c + w, c + 5 * w), fill=white)
+    elif mark == "waves":
+        for r in (2 * w, 4 * w):
+            d.arc((c - r, c - r, c + r, c + r), -60, 60, fill=white, width=w)
+        d.ellipse((c - 2 * w, c - w, c, c + w), fill=white)
+    else:  # idle: a dot
+        d.ellipse((c - 2 * w, c - 2 * w, c + 2 * w, c + 2 * w), fill=white)
+    return img
+
+
+def _open(path: Path) -> None:
+    if sys.platform == "win32":
+        os.startfile(path)  # noqa: S606 — opens with the user's default app
+    else:
+        subprocess.Popen(["xdg-open" if sys.platform.startswith("linux") else "open", str(path)])
+
+
+class Tray:
+    def __init__(self, client: ControlClient):
+        self.client = client
+        self.status: Optional[dict] = None
+        self._stop = threading.Event()
+        self.icon = None
+
+    # --- actions -------------------------------------------------------------------------
+
+    def _do(self, action, body=None):
+        self.status = self.client.post(action, body) or self.client.status()
+        self._refresh()
+
+    def _restart_server(self, *_):
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        for verb in ("/End", "/Run"):
+            subprocess.run(["schtasks", verb, "/TN", settings.server_task_name],
+                           capture_output=True, creationflags=flags)
+
+    def _quit(self, icon, _item):
+        self._stop.set()
+        icon.stop()
+
+    # --- menu ------------------------------------------------------------------------------
+
+    def _menu(self):
+        import pystray
+        from pystray import Menu, MenuItem as Item
+
+        up = lambda _: self.status is not None  # noqa: E731
+
+        def volume_item(pct):
+            return Item(f"{pct}%", lambda *_: self._do("volume", {"value": pct / 100}),
+                        checked=lambda _: bool(self.status) and round(self.status["volume"] * 100) == pct,
+                        radio=True)
+
+        def recent_items():
+            history = (self.status or {}).get("history", [])
+            items = [Item(_label(h), (lambda hid: lambda *_: self._do("replay", {"id": hid}))(h["id"]),
+                          enabled=h["replayable"])
+                     for h in history[:10]]
+            return items or [Item("(nothing yet)", None, enabled=False)]
+
+        return Menu(
+            Item(lambda _: "Resume" if self.status and self.status["paused"] else "Pause",
+                 lambda *_: self._do("toggle"), default=True, enabled=up),
+            Item("Skip current", lambda *_: self._do("skip"),
+                 enabled=lambda _: bool(self.status and self.status["current"])),
+            Item(lambda _: f"Clear queue ({len(self.status['queue']) if self.status else 0})",
+                 lambda *_: self._do("clear"), enabled=lambda _: bool(self.status and self.status["queue"])),
+            Item("Mute", lambda *_: self._do("toggle-mute"), enabled=up,
+                 checked=lambda _: bool(self.status and self.status["muted"])),
+            Item("Volume", Menu(*[volume_item(p) for p in VOLUME_PRESETS]), enabled=up),
+            Item("Recent messages (click to replay)", Menu(recent_items), enabled=up),
+            Menu.SEPARATOR,
+            Item("Open control page", lambda *_: webbrowser.open(f"{self.client.base_url}/control")),
+            Item("Restart server", self._restart_server, visible=sys.platform == "win32"),
+            Item("Open log", lambda *_: _open(Path(os.environ.get(
+                "AV_LOG_FILE", Path.home() / ".adjutantvoice" / "server.log")))),
+            Item("Open config", lambda *_: _open(Path.home() / ".adjutantvoice" / ".env")),
+            Menu.SEPARATOR,
+            Item("Quit tray icon", self._quit),
+        )
+
+    # --- polling -----------------------------------------------------------------------------
+
+    def _refresh(self):
+        if self.icon is None:
+            return
+        self.icon.icon = icon_image(state_of(self.status))
+        self.icon.title = tooltip(self.status)
+        self.icon.update_menu()
+
+    def _poll(self):
+        last = object()
+        while not self._stop.is_set():
+            self.status = self.client.status()
+            key = json.dumps(self.status, sort_keys=True, default=str)
+            if key != last:
+                last = key
+                self._refresh()
+            self._stop.wait(1.0)
+
+    def run(self):
+        import pystray
+
+        self.status = self.client.status()
+        self.icon = pystray.Icon("AdjutantVoice", icon_image(state_of(self.status)),
+                                 tooltip(self.status), menu=self._menu())
+        threading.Thread(target=self._poll, name="adjutantvoice-tray-poll", daemon=True).start()
+        self.icon.run()
+
+
+def _label(h: dict) -> str:
+    text = h["text"] if len(h["text"]) <= 50 else h["text"][:47] + "…"
+    return text.replace("&", "&&")  # Windows menus treat & as a mnemonic marker
+
+
+def main() -> None:
+    Tray(ControlClient(f"http://127.0.0.1:{settings.mcp_port}")).run()
+
+
+if __name__ == "__main__":
+    main()

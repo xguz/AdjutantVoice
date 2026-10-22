@@ -68,6 +68,10 @@ class Settings(BaseSettings):
     # MCP output
     tts_output_dir: Path = Path("tts_output")
     speak_gap_seconds: float = 2.0      # pause between back-to-back tts_speak clips
+    # Remembered player settings (volume, mute) for tts_speak playback.
+    player_state_path: Path = Path.home() / ".adjutantvoice" / "player_state.json"
+    # Windows scheduled task the tray's "Restart server" restarts (see adjutantvoice-windows).
+    server_task_name: str = "AdjutantVoice MCP"
 
     # CLI request timeouts (seconds), overrideable via
     # AV_CLI_SPEAK_TIMEOUT / AV_CLI_SPEAK_FILE_TIMEOUT for slower

@@ -21,6 +21,7 @@ dependencies = [
     "ruamel.yaml",
     "omnivoice",
     "psutil",        # engine: available-memory check before starting the worker
+    "sounddevice",   # tts_speak playback with pause/volume (falls back to ffplay)
 ]
 
 [project.optional-dependencies]
@@ -33,6 +34,10 @@ dev = [
 openvino = [
     "openvino",    # AV_BACKEND=openvino (see `av openvino export`)
     "tokenizers",
+]
+tray = [
+    "pystray",     # `av tray`
+    "pillow",
 ]
 
 [project.scripts]

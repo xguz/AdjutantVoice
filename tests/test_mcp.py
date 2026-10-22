@@ -59,35 +59,6 @@ def test_tts_stream_returns_raw_bytes():
 
 
 # ---------------------------------------------------------------------------
-# tts_speak
-# ---------------------------------------------------------------------------
-
-def test_tts_speak_plays_and_confirms(monkeypatch):
-    calls = []
-    monkeypatch.setattr(
-        mcp_module.subprocess,
-        "run",
-        lambda *a, **k: calls.append((a, k)) or subprocess.CompletedProcess(a, 0),
-    )
-
-    result = mcp_module.tts_speak("hello there", ctx=None)
-
-    assert result == "Played 3.2 s of audio."
-    assert len(calls) == 1
-    assert calls[0][0][0][0] == "ffplay"
-
-
-def test_tts_speak_raises_runtime_error_if_ffplay_missing(monkeypatch):
-    def _raise(*a, **k):
-        raise FileNotFoundError()
-
-    monkeypatch.setattr(mcp_module.subprocess, "run", _raise)
-
-    with pytest.raises(RuntimeError, match="ffplay"):
-        mcp_module.tts_speak("hello there", ctx=None)
-
-
-# ---------------------------------------------------------------------------
 # start
 # ---------------------------------------------------------------------------
 
@@ -114,80 +85,110 @@ def test_start_stdio_leaves_event_loop_alone(monkeypatch):
 
 
 # ---------------------------------------------------------------------------
-# tts_speak playback queue
+# tts_speak (queued playback)
 # ---------------------------------------------------------------------------
 
-@pytest.fixture
-def playback(monkeypatch, tmp_settings):
-    """Fresh queue, short gap, and a fake ffplay that records when each clip played."""
-    import threading
-    import time
-
-    monkeypatch.setattr(mcp_module, "_playback", mcp_module._PlaybackQueue())
-    monkeypatch.setattr(tmp_settings, "speak_gap_seconds", 0.3)
-    played = []
-    lock = threading.Lock()
-
-    def fake_synth(text):
-        if text == "boom":
-            raise RuntimeError("synthesis failed")
-        if text == "slow to synthesize":
-            time.sleep(0.4)
-        return text.encode(), 1.0
-
-    def fake_ffplay(cmd, **kwargs):
-        start = time.monotonic()
-        time.sleep(0.2)
-        with lock:
-            played.append((open(cmd[-1], "rb").read().decode(), start, time.monotonic()))
-
-    monkeypatch.setattr(tts, "synthesize_with_duration", fake_synth)
-    monkeypatch.setattr(mcp_module.subprocess, "run", fake_ffplay)
-    return played
-
-
-def _speak_concurrently(*texts):
-    import threading
-    import time
-
-    threads = []
-    for text in texts:
-        t = threading.Thread(target=lambda s=text: _ignore_errors(mcp_module.tts_speak, s, ctx=None))
-        t.start()
-        threads.append(t)
-        time.sleep(0.05)  # fixes the arrival order
-    for t in threads:
-        t.join(10)
-
-
-def _ignore_errors(fn, *args, **kwargs):
-    try:
-        fn(*args, **kwargs)
-    except RuntimeError:
+class _SilentOutput:
+    def play(self, samples, rate, ctl):
         pass
 
 
-def test_tts_speak_plays_one_at_a_time_in_arrival_order_with_a_gap(playback):
-    # The first caller is slower to synthesize, but it arrived first, so it plays first.
-    _speak_concurrently("slow to synthesize", "second", "third")
+@pytest.fixture
+def player(monkeypatch, tmp_settings):
+    import numpy as np
 
-    assert [text for text, _, _ in playback] == ["slow to synthesize", "second", "third"]
-    for (_, _, prev_end), (_, next_start, _) in zip(playback, playback[1:]):
-        assert next_start - prev_end >= 0.3 - 0.02  # no overlap, gap respected
+    from adjutantvoice.player import Player
 
-
-def test_tts_speak_failure_does_not_block_the_queue(playback):
-    _speak_concurrently("first", "boom", "third")
-
-    assert [text for text, _, _ in playback] == ["first", "third"]
+    p = Player(output=_SilentOutput(), state_path=tmp_settings.player_state_path)
+    monkeypatch.setattr(mcp_module, "get_player", lambda: p)
+    # fake_synthesize returns b"FAKE_MP3"; pretend it decodes to 0.1 s of audio
+    monkeypatch.setattr(mcp_module.sf, "read", lambda *a, **k: (np.zeros((2400, 1), np.float32), 24000))
+    return p
 
 
-def test_tts_speak_no_gap_when_nothing_played_recently(playback):
-    import time
+def test_tts_speak_returns_once_queued(player):
+    player.pause()  # keep it in the queue so we can look at it
 
-    mcp_module.tts_speak("hello", ctx=None)
-    time.sleep(0.4)  # longer than the gap
-    t = time.monotonic()
-    mcp_module.tts_speak("later", ctx=None)
+    result = mcp_module.tts_speak("hello there", ctx=None)
 
-    assert playback[1][1] - t < 0.1  # played right away
+    assert result == "Queued 3.2 s of audio (playback is paused)."
+    assert [c["text"] for c in player.status()["queue"]] == ["hello there"]
+
+
+def test_tts_speak_reports_clips_ahead(player):
+    player.pause()
+    mcp_module.tts_speak("first", ctx=None)
+
+    assert mcp_module.tts_speak("second", ctx=None) == \
+        "Queued 3.2 s of audio (playback is paused, 1 clip(s) ahead of it)."
+
+
+def test_tts_speak_while_muted_skips_synthesis(player, monkeypatch):
+    player.set_muted(True)
+    monkeypatch.setattr(tts, "synthesize_with_duration", lambda text: pytest.fail("synthesized while muted"))
+
+    assert mcp_module.tts_speak("hello", ctx=None) == "Muted: the message was not spoken."
+
+
+def test_tts_speak_failure_releases_its_place(player, monkeypatch):
+    player.pause()
+
+    def _boom(text):
+        raise RuntimeError("TTS worker died")
+
+    monkeypatch.setattr(tts, "synthesize_with_duration", _boom)
+    with pytest.raises(RuntimeError, match="worker died"):
+        mcp_module.tts_speak("hello", ctx=None)
+
+    assert player.status()["queue"] == []
+    assert player.status()["history"][0]["status"] == "failed"
+
+
+# ---------------------------------------------------------------------------
+# /control endpoints
+# ---------------------------------------------------------------------------
+
+@pytest.fixture
+def control(player):
+    from starlette.testclient import TestClient
+
+    # No `with`: the MCP lifespan (which loads the model) doesn't run.
+    return TestClient(mcp_module.mcp.http_app(), base_url="http://127.0.0.1:8222")
+
+
+OK = {"X-AdjutantVoice": "1"}
+
+
+def test_control_status(control):
+    r = control.get("/control/status")
+    assert r.status_code == 200
+    assert r.json()["state"] == "idle"
+
+
+def test_control_actions_change_the_player(control, player):
+    assert control.post("/control/pause", headers=OK).json()["paused"] is True
+    assert control.post("/control/toggle", headers=OK).json()["paused"] is False
+    assert control.post("/control/volume", headers=OK, json={"value": 0.25}).json()["volume"] == 0.25
+    assert control.post("/control/toggle-mute", headers=OK).json()["muted"] is True
+    assert player.muted is True
+
+
+def test_control_post_requires_header(control, player):
+    r = control.post("/control/pause")
+    assert r.status_code == 403
+    assert player.paused is False
+
+
+def test_control_rejects_non_local_host(control):
+    assert control.get("/control/status", headers={"Host": "evil.example"}).status_code == 403
+    assert control.post("/control/pause", headers={**OK, "Host": "evil.example"}).status_code == 403
+
+
+def test_control_bad_requests(control):
+    assert control.post("/control/explode", headers=OK).status_code == 404
+    assert control.post("/control/volume", headers=OK, json={}).status_code == 400
+
+
+def test_control_page_is_served(control):
+    r = control.get("/control")
+    assert r.status_code == 200 and "AdjutantVoice" in r.text

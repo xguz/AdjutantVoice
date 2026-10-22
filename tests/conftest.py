@@ -119,4 +119,5 @@ def tmp_settings(tmp_path, monkeypatch):
     # behavior explicitly write a file to this path first.
     monkeypatch.setattr(settings, "bundled_voice_clone_path", tmp_path / "bundled" / "default.pkl")
     monkeypatch.setattr(settings, "completion_prompt_marker", tmp_path / ".completion_prompted")
+    monkeypatch.setattr(settings, "player_state_path", tmp_path / "player_state.json")
     return settings

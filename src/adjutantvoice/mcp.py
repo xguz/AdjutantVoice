@@ -4,7 +4,10 @@ AdjutantVoice MCP Server — OmniVoice TTS exposed via FastMCP.
 Tools:
   tts_file    — synthesise a text file → returns an audio file path on disk
   tts_stream  — synthesise a text snippet → returns raw MP3 bytes
-  tts_speak   — synthesise text and play it aloud on the server machine
+  tts_speak   — synthesise text and queue it for playback on the server machine
+
+Playback (pause, mute, volume, skip, history) can be controlled over HTTP at
+/control — used by the tray app (``av tray``).
 
 Run via the unified CLI:
   av mcp start                                # streamable-http (default)
@@ -22,19 +25,21 @@ or overridden with --port.
 from __future__ import annotations
 
 import asyncio
-import subprocess
+import io
 import sys
-import tempfile
-import threading
-import time
 import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
 
+import soundfile as sf
 from fastmcp import FastMCP, Context
+from starlette.requests import Request
+from starlette.responses import HTMLResponse, JSONResponse, Response
 
 from adjutantvoice import engine
 from adjutantvoice.config import settings
+from adjutantvoice.control_page import CONTROL_PAGE
+from adjutantvoice.player import get_player
 
 
 # ---------------------------------------------------------------------------
@@ -123,103 +128,109 @@ def tts_stream(text: str, ctx: Context) -> bytes:
 @mcp.tool(
     name="tts_speak",
     description=(
-        "Synthesise text with the Adjutant voice clone and play the audio "
-        "aloud on the server machine using the system's default audio output. "
-        "Returns a confirmation message once playback completes."
+        "Synthesise text with the Adjutant voice clone and play it aloud on the "
+        "server machine's speakers. Returns as soon as the clip is queued; clips "
+        "play one at a time, and the user can pause, mute or skip them."
     ),
 )
 def tts_speak(text: str, ctx: Context) -> str:
-    """Synthesise text and play it through the server's speakers.
+    """Synthesise text and queue it for playback on the server's speakers.
 
-    Delegates playback to ``ffplay`` (bundled with ffmpeg). Audio is written
-    to a temporary file, played, then deleted.
+    Returns once the clip is queued, not when it has finished playing, so the
+    caller isn't held up (or stuck while playback is paused). Clips play in
+    the order the calls arrived — see :mod:`adjutantvoice.player`.
 
     Args:
         text: The text to speak aloud.
 
     Returns:
-        A short confirmation string, e.g. ``'Played 3.2 s of audio.'``
-        Duration is computed from the raw sample count, so it's exact
-        rather than estimated from the encoded MP3 size.
-
-    Raises:
-        RuntimeError: If ``ffplay`` is not found on the server's PATH.
+        A short status string, e.g. ``'Queued 3.2 s of audio.'``, or a note
+        that nothing will play because the player is muted.
     """
+    player = get_player()
     # Take a place in line on arrival, so clips play in the order they were
     # requested; synthesis still overlaps with an earlier clip's playback.
-    ticket = _playback.take_ticket()
-    played = False
-    tmp_path = None
+    clip = player.reserve(text)
+    if clip is None:
+        return "Muted: the message was not spoken."
     try:
         mp3_bytes, duration_s = engine.synthesize_with_duration(text)
-
-        with tempfile.NamedTemporaryFile(suffix=".mp3", delete=False) as tmp:
-            tmp_path = Path(tmp.name)
-            tmp_path.write_bytes(mp3_bytes)
-
-        _playback.wait_turn(ticket)
-        played = True
-        subprocess.run(
-            ["ffplay", "-nodisp", "-autoexit", "-loglevel", "quiet", str(tmp_path)],
-            check=True,
-            capture_output=True,
-            # Windows: don't flash a console window when the server runs windowless.
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        )
-        return f"Played {duration_s} s of audio."
-    except FileNotFoundError:
-        raise RuntimeError(
-            "ffplay not found. Install ffmpeg on the server machine "
-            "(`sudo apt install ffmpeg` or `brew install ffmpeg`)."
-        ) from None
-    finally:
-        _playback.finish(ticket, played)
-        if tmp_path is not None:
-            tmp_path.unlink(missing_ok=True)
+        samples, sample_rate = sf.read(io.BytesIO(mp3_bytes), dtype="float32", always_2d=True)
+    except BaseException:
+        player.cancel(clip)
+        raise
+    ahead = player.fill(clip, samples.mean(axis=1), sample_rate)
+    if clip.status == "dropped":
+        return "Muted: the message was not spoken."
+    notes = []
+    if player.paused:
+        notes.append("playback is paused")
+    if ahead:
+        notes.append(f"{ahead} clip(s) ahead of it")
+    return f"Queued {duration_s} s of audio" + (f" ({', '.join(notes)})." if notes else ".")
 
 
-class _PlaybackQueue:
-    """Plays one clip at a time, first come first served, with a pause between
-    back-to-back clips (``settings.speak_gap_seconds``).
+# ---------------------------------------------------------------------------
+# Playback control (HTTP, for the tray app and the control page)
+# ---------------------------------------------------------------------------
+#
+#   GET  /control/status          player state, queue and recent clips (JSON)
+#   POST /control/<action>        pause, resume, toggle, skip, clear, mute, unmute,
+#                                 toggle-mute, volume {"value": 0..1}, replay {"id": n}
+#   GET  /control                 a small control page
+#
+# Only for this machine: the Host header must be localhost (blocks DNS rebinding)
+# and POSTs need an X-AdjutantVoice header, which a web page on another origin
+# can't send without a CORS preflight this server never approves.
 
-    tts_speak calls run concurrently in FastMCP's thread pool; without this,
-    two calls (e.g. from two Claude sessions) would talk over each other.
-    """
-
-    def __init__(self):
-        self._cond = threading.Condition()
-        self._next_ticket = 0
-        self._serving = 0
-        self._finished: set[int] = set()
-        self._last_end = float("-inf")
-
-    def take_ticket(self) -> int:
-        with self._cond:
-            ticket = self._next_ticket
-            self._next_ticket += 1
-            return ticket
-
-    def wait_turn(self, ticket: int) -> None:
-        """Block until every earlier ticket is finished and the gap has passed."""
-        with self._cond:
-            self._cond.wait_for(lambda: self._serving == ticket)
-            delay = self._last_end + settings.speak_gap_seconds - time.monotonic()
-        if delay > 0:
-            time.sleep(delay)
-
-    def finish(self, ticket: int, played: bool) -> None:
-        """Release *ticket*; also called for tickets that never played (e.g. synthesis failed)."""
-        with self._cond:
-            if played:
-                self._last_end = time.monotonic()
-            self._finished.add(ticket)
-            while self._serving in self._finished:
-                self._finished.remove(self._serving)
-                self._serving += 1
-            self._cond.notify_all()
+_LOCAL_HOSTS = {"127.0.0.1", "localhost", "[::1]"}
+_ACTIONS = {
+    "pause": lambda p, _: p.pause(),
+    "resume": lambda p, _: p.resume(),
+    "toggle": lambda p, _: p.toggle_pause(),
+    "skip": lambda p, _: p.skip(),
+    "clear": lambda p, _: p.clear(),
+    "mute": lambda p, _: p.set_muted(True),
+    "unmute": lambda p, _: p.set_muted(False),
+    "toggle-mute": lambda p, _: p.set_muted(not p.muted),
+    "volume": lambda p, body: p.set_volume(body["value"]),
+    "replay": lambda p, body: p.replay(int(body["id"])),
+}
 
 
-_playback = _PlaybackQueue()
+def _is_local(request: Request) -> bool:
+    host = request.headers.get("host", "")
+    host = host.rsplit(":", 1)[0] if not host.endswith("]") else host
+    return host in _LOCAL_HOSTS
+
+
+@mcp.custom_route("/control/status", methods=["GET"], include_in_schema=False)
+async def control_status(request: Request) -> Response:
+    if not _is_local(request):
+        return JSONResponse({"error": "forbidden"}, status_code=403)
+    return JSONResponse(get_player().status())
+
+
+@mcp.custom_route("/control/{action}", methods=["POST"], include_in_schema=False)
+async def control_action(request: Request) -> Response:
+    if not _is_local(request) or request.headers.get("x-adjutantvoice") != "1":
+        return JSONResponse({"error": "forbidden"}, status_code=403)
+    action = _ACTIONS.get(request.path_params["action"])
+    if action is None:
+        return JSONResponse({"error": "unknown action"}, status_code=404)
+    try:
+        body = await request.json() if await request.body() else {}
+        action(get_player(), body)
+    except (KeyError, TypeError, ValueError) as exc:
+        return JSONResponse({"error": f"bad request: {exc}"}, status_code=400)
+    return JSONResponse(get_player().status())
+
+
+@mcp.custom_route("/control", methods=["GET"], include_in_schema=False)
+async def control_page(request: Request) -> Response:
+    if not _is_local(request):
+        return JSONResponse({"error": "forbidden"}, status_code=403)
+    return HTMLResponse(CONTROL_PAGE)
 
 
 # ---------------------------------------------------------------------------
