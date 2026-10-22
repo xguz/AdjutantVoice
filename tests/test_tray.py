@@ -34,3 +34,52 @@ def test_icon_drawn_for_every_state(state):
     pytest.importorskip("PIL")
     img = tray.icon_image(state)
     assert img.size == (64, 64)
+
+
+# ---------------------------------------------------------------------------
+# flyout panel
+# ---------------------------------------------------------------------------
+
+from adjutantvoice.tray_flyout import place_near  # noqa: E402
+
+SCREEN = (0, 0, 1920, 1032)  # work area above a bottom taskbar
+
+
+def test_panel_opens_above_a_bottom_tray_and_stays_on_screen():
+    x, y = place_near((1850, 1060), (320, 172), SCREEN)
+    assert y + 172 <= 1032 - 12          # above the taskbar
+    assert x + 320 <= 1920 - 12          # not off the right edge
+    assert x < 1850                      # extends left from the cursor
+
+
+def test_panel_opens_below_a_top_taskbar():
+    x, y = place_near((1850, 10), (320, 172), (0, 40, 1920, 1080))
+    assert y >= 40 + 12
+
+
+def test_panel_centred_on_cursor_when_there_is_room():
+    x, _ = place_near((900, 1060), (320, 172), SCREEN)
+    assert x == 900 - 160
+
+
+def test_flyout_builds_and_refreshes():
+    tk = pytest.importorskip("tkinter")
+    try:
+        root = tk.Tk(); root.destroy()
+    except tk.TclError:
+        pytest.skip("no display")
+    from adjutantvoice.tray_flyout import Flyout
+
+    sent = []
+    status = {"state": "paused", "paused": True, "muted": False, "volume": 0.4,
+              "current": {"text": "Hello"}, "queue": [{}], "history": []}
+    f = Flyout(get_status=lambda: status, send=lambda a, b=None: sent.append((a, b)) or status)
+    try:
+        f._refresh(force_volume=True)
+        assert f.pause.cget("text") == "Resume"
+        assert round(f.volume.get()) == 40
+        assert "paused, 1 queued" in f.title.cget("text")
+        f._do("skip")
+        assert sent == [("skip", None)]
+    finally:
+        f.root.destroy()

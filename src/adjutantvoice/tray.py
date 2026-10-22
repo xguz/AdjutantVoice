@@ -2,9 +2,11 @@
 System-tray controller for AdjutantVoice playback (``av tray``).
 
 Talks to the running MCP server's /control endpoints, so it keeps working
-(and shows the server as down) while the server restarts. Left-click toggles
-pause; the menu has skip, clear, mute, volume presets, recent messages to
-replay, the control page, and — on Windows — restarting the server task.
+(and shows the server as down) while the server restarts. Left-click opens a
+small panel with a volume slider, pause, skip and mute (tray menus can't hold
+sliders); the right-click menu has those plus clear, volume presets, recent
+messages to replay, the control page, and — on Windows — restarting the
+server task. Without tkinter, left-click toggles pause instead.
 
 Needs ``pip install adjutantvoice[tray]`` (pystray, Pillow).
 """
@@ -122,6 +124,7 @@ class Tray:
         self.status: Optional[dict] = None
         self._stop = threading.Event()
         self.icon = None
+        self.flyout = None
 
     # --- actions -------------------------------------------------------------------------
 
@@ -138,6 +141,8 @@ class Tray:
     def _quit(self, icon, _item):
         self._stop.set()
         icon.stop()
+        if self.flyout is not None:
+            self.flyout.request_quit()
 
     # --- menu ------------------------------------------------------------------------------
 
@@ -159,9 +164,11 @@ class Tray:
                      for h in history[:10]]
             return items or [Item("(nothing yet)", None, enabled=False)]
 
+        panel = self.flyout is not None
         return Menu(
+            Item("Volume and controls…", lambda *_: self.flyout.request_toggle(), default=True, visible=panel),
             Item(lambda _: "Resume" if self.status and self.status["paused"] else "Pause",
-                 lambda *_: self._do("toggle"), default=True, enabled=up),
+                 lambda *_: self._do("toggle"), default=not panel, enabled=up),
             Item("Skip current", lambda *_: self._do("skip"),
                  enabled=lambda _: bool(self.status and self.status["current"])),
             Item(lambda _: f"Clear queue ({len(self.status['queue']) if self.status else 0})",
@@ -203,10 +210,28 @@ class Tray:
         import pystray
 
         self.status = self.client.status()
+        try:
+            from adjutantvoice.tray_flyout import Flyout
+
+            self.flyout = Flyout(get_status=lambda: self.status, send=self._send)
+        except Exception:  # no tkinter / no display: menu only
+            logger.warning("Volume panel unavailable; left-click will toggle pause", exc_info=True)
+            self.flyout = None
         self.icon = pystray.Icon("AdjutantVoice", icon_image(state_of(self.status)),
                                  tooltip(self.status), menu=self._menu())
         threading.Thread(target=self._poll, name="adjutantvoice-tray-poll", daemon=True).start()
-        self.icon.run()
+        if self.flyout is None:
+            self.icon.run()
+            return
+        # Tk needs the main thread; the tray icon runs its own message loop on another.
+        threading.Thread(target=self.icon.run, name="adjutantvoice-tray-icon", daemon=True).start()
+        self.flyout.run()
+        self._stop.set()
+        self.icon.stop()
+
+    def _send(self, action, body=None):
+        self._do(action, body)
+        return self.status
 
 
 def _label(h: dict) -> str:
