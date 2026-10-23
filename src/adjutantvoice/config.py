@@ -72,6 +72,9 @@ class Settings(BaseSettings):
     player_state_path: Path = Path.home() / ".adjutantvoice" / "player_state.json"
     # Windows scheduled task the tray's "Restart server" restarts (see adjutantvoice-windows).
     server_task_name: str = "AdjutantVoice MCP"
+    # Written when the user quits the tray icon (removed when it starts again), so
+    # a supervisor such as adjutantvoice-windows' watchdog knows not to restart it.
+    tray_quit_marker: Path = Path.home() / ".adjutantvoice" / "tray.quit"
 
     # CLI request timeouts (seconds), overrideable via
     # AV_CLI_SPEAK_TIMEOUT / AV_CLI_SPEAK_FILE_TIMEOUT for slower

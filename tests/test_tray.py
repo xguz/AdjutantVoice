@@ -83,3 +83,24 @@ def test_flyout_builds_and_refreshes():
         assert sent == [("skip", None)]
     finally:
         f.root.destroy()
+
+
+def test_quit_leaves_a_marker_and_starting_removes_it(monkeypatch, tmp_path):
+    from adjutantvoice.config import settings
+
+    marker = tmp_path / "tray.quit"
+    monkeypatch.setattr(settings, "tray_quit_marker", marker)
+    t = tray.Tray(tray.ControlClient("http://127.0.0.1:1"))
+
+    class FakeIcon:
+        stopped = False
+        def stop(self):
+            self.stopped = True
+
+    icon = FakeIcon()
+    t._quit(icon, None)
+    assert marker.exists() and icon.stopped
+
+    monkeypatch.setattr(tray.Tray, "run", lambda self: None)
+    tray.main()
+    assert not marker.exists()

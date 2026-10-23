@@ -139,6 +139,12 @@ class Tray:
                            capture_output=True, creationflags=flags)
 
     def _quit(self, icon, _item):
+        # The user chose to quit: tell supervisors (the watchdog) not to bring it back.
+        try:
+            settings.tray_quit_marker.parent.mkdir(parents=True, exist_ok=True)
+            settings.tray_quit_marker.write_text("quit from the tray menu\n", encoding="utf-8")
+        except OSError:
+            logger.warning("Could not write %s", settings.tray_quit_marker)
         self._stop.set()
         icon.stop()
         if self.flyout is not None:
@@ -240,6 +246,7 @@ def _label(h: dict) -> str:
 
 
 def main() -> None:
+    settings.tray_quit_marker.unlink(missing_ok=True)  # starting again means it's wanted
     Tray(ControlClient(f"http://127.0.0.1:{settings.mcp_port}")).run()
 
 
