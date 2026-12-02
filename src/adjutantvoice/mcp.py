@@ -27,6 +27,7 @@ from __future__ import annotations
 import asyncio
 import io
 import sys
+import threading
 import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -176,7 +177,8 @@ def tts_speak(text: str, ctx: Context) -> str:
 #
 #   GET  /control/status          player state, queue and recent clips (JSON)
 #   POST /control/<action>        pause, resume, toggle, skip, clear, mute, unmute,
-#                                 toggle-mute, volume {"value": 0..1}, replay {"id": n}
+#                                 toggle-mute, volume {"value": 0..1}, replay {"id": n},
+#                                 free-memory (stop the model worker now)
 #   GET  /control                 a small control page
 #
 # Only for this machine: the Host header must be localhost (blocks DNS rebinding)
@@ -208,14 +210,32 @@ def _is_local(request: Request) -> bool:
 async def control_status(request: Request) -> Response:
     if not _is_local(request):
         return JSONResponse({"error": "forbidden"}, status_code=403)
-    return JSONResponse(get_player().status())
+    return JSONResponse(_status())
+
+
+def _status() -> dict:
+    """Player status plus whether the model is in memory (``model``)."""
+    return {**get_player().status(), "model": engine.worker_status()}
+
+
+def _free_memory() -> None:
+    # A request in progress holds the engine until it finishes; don't make the
+    # caller wait for that. The tray and the control page poll, so they see the
+    # model go once it has.
+    stopper = threading.Thread(target=engine.free_memory, name="adjutantvoice-free-memory", daemon=True)
+    stopper.start()
+    stopper.join(3)
 
 
 @mcp.custom_route("/control/{action}", methods=["POST"], include_in_schema=False)
 async def control_action(request: Request) -> Response:
     if not _is_local(request) or request.headers.get("x-adjutantvoice") != "1":
         return JSONResponse({"error": "forbidden"}, status_code=403)
-    action = _ACTIONS.get(request.path_params["action"])
+    name = request.path_params["action"]
+    if name == "free-memory":
+        await asyncio.to_thread(_free_memory)
+        return JSONResponse(_status())
+    action = _ACTIONS.get(name)
     if action is None:
         return JSONResponse({"error": "unknown action"}, status_code=404)
     try:
@@ -223,7 +243,7 @@ async def control_action(request: Request) -> Response:
         action(get_player(), body)
     except (KeyError, TypeError, ValueError) as exc:
         return JSONResponse({"error": f"bad request: {exc}"}, status_code=400)
-    return JSONResponse(get_player().status())
+    return JSONResponse(_status())
 
 
 @mcp.custom_route("/control", methods=["GET"], include_in_schema=False)

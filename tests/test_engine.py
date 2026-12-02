@@ -117,6 +117,31 @@ def test_unload_stops_worker(worker_mode):
     assert engine.is_loaded() is False
 
 
+def test_free_memory_stops_worker_and_next_request_restarts_it(worker_mode):
+    engine.load()
+    assert engine.free_memory() is False  # nothing running yet
+    engine.synthesize("hello")
+    proc = engine._proc
+    status = engine.worker_status()
+    assert status["loaded"] is True and status["can_free"] is True
+    assert status["memory_bytes"] > 0
+
+    assert engine.free_memory() is True
+
+    assert not proc.is_alive()
+    assert engine.worker_status()["loaded"] is False
+    assert engine.is_loaded() is True  # still usable
+    assert engine.synthesize("again") == b"MP3:again"
+
+
+def test_free_memory_is_a_no_op_in_process(monkeypatch):
+    from adjutantvoice.config import settings
+
+    monkeypatch.setattr(settings, "idle_unload_seconds", 0)
+    assert engine.free_memory() is False
+    assert engine.worker_status()["can_free"] is False
+
+
 def test_stuck_request_times_out_and_worker_is_replaced(worker_mode):
     engine.load()
     engine.synthesize("warm up")  # start the worker under the normal budget

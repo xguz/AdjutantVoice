@@ -347,4 +347,5 @@ def get_player() -> Player:
     with _player_lock:
         if _player is None:
             _player = Player(state_path=settings.player_state_path)
+            _player.paused = settings.start_paused
         return _player

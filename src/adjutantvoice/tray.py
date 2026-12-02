@@ -8,6 +8,9 @@ sliders); the right-click menu has those plus clear, volume presets, recent
 messages to replay, the control page, and — on Windows — restarting the
 server task. Without tkinter, left-click toggles pause instead.
 
+Only one tray runs per session: starting another one (e.g. from a shortcut while
+it's already running) opens the running tray's panel instead.
+
 Needs ``pip install adjutantvoice[tray]`` (pystray, Pillow).
 """
 
@@ -111,6 +114,71 @@ def icon_image(state: str, size: int = 64):
     return img
 
 
+def model_text(status: Optional[dict]) -> str:
+    """'loaded, 2.1 GB' / 'not loaded' for the model worker."""
+    model = (status or {}).get("model")
+    if not model or not model["loaded"]:
+        return "not loaded"
+    gb = model.get("memory_bytes")
+    return f"loaded, {gb / 2**30:.1f} GB" if gb else "loaded"
+
+
+def can_free(status: Optional[dict]) -> bool:
+    model = (status or {}).get("model")
+    return bool(model and model["loaded"] and model.get("can_free"))
+
+
+# --- one tray per session (Windows) -------------------------------------------------------
+
+_MUTEX_NAME = r"Local\AdjutantVoiceTray"
+_SHOW_EVENT_NAME = r"Local\AdjutantVoiceTrayShow"
+_mutex_handle = None  # held for the life of the process
+
+
+def claim_single_instance() -> bool:
+    """True if this is the only tray; otherwise ask the running one to show its panel.
+
+    Always True off Windows (no check there).
+    """
+    global _mutex_handle
+    if sys.platform != "win32":
+        return True
+    import ctypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateMutexW.restype = ctypes.c_void_p
+    kernel32.OpenEventW.restype = ctypes.c_void_p
+    handle = kernel32.CreateMutexW(None, False, _MUTEX_NAME)
+    if ctypes.get_last_error() != 183:  # ERROR_ALREADY_EXISTS
+        _mutex_handle = handle
+        return True
+    kernel32.CloseHandle(ctypes.c_void_p(handle))
+    event = kernel32.OpenEventW(0x0002, False, _SHOW_EVENT_NAME)  # EVENT_MODIFY_STATE
+    if event:
+        kernel32.SetEvent(ctypes.c_void_p(event))
+        kernel32.CloseHandle(ctypes.c_void_p(event))
+    return False
+
+
+def _watch_show_requests(on_show) -> None:
+    """Call *on_show* whenever a second tray instance asks this one to show its panel."""
+    if sys.platform != "win32":
+        return
+    import ctypes
+
+    kernel32 = ctypes.windll.kernel32
+    kernel32.CreateEventW.restype = ctypes.c_void_p
+    event = kernel32.CreateEventW(None, False, False, _SHOW_EVENT_NAME)  # auto-reset
+    if not event:
+        return
+
+    def loop():
+        while kernel32.WaitForSingleObject(ctypes.c_void_p(event), ctypes.c_uint32(0xFFFFFFFF)) == 0:  # INFINITE
+            on_show()
+
+    threading.Thread(target=loop, name="adjutantvoice-tray-show", daemon=True).start()
+
+
 def _open(path: Path) -> None:
     if sys.platform == "win32":
         os.startfile(path)  # noqa: S606 — opens with the user's default app
@@ -137,6 +205,9 @@ class Tray:
         for verb in ("/End", "/Run"):
             subprocess.run(["schtasks", verb, "/TN", settings.server_task_name],
                            capture_output=True, creationflags=flags)
+
+    def _free_memory(self, *_):
+        self._do("free-memory")
 
     def _quit(self, icon, _item):
         # The user chose to quit: tell supervisors (the watchdog) not to bring it back.
@@ -181,11 +252,14 @@ class Tray:
                  lambda *_: self._do("clear"), enabled=lambda _: bool(self.status and self.status["queue"])),
             Item("Mute", lambda *_: self._do("toggle-mute"), enabled=up,
                  checked=lambda _: bool(self.status and self.status["muted"])),
+            Item(lambda _: f"Free memory (model {model_text(self.status)})", self._free_memory,
+                 enabled=lambda _: can_free(self.status)),
             Item("Volume", Menu(*[volume_item(p) for p in VOLUME_PRESETS]), enabled=up),
             Item("Recent messages (click to replay)", Menu(recent_items), enabled=up),
             Menu.SEPARATOR,
             Item("Open control page", lambda *_: webbrowser.open(f"{self.client.base_url}/control")),
-            Item("Restart server", self._restart_server, visible=sys.platform == "win32"),
+            Item(lambda _: "Restart server" if self.status else "Start server", self._restart_server,
+                 visible=sys.platform == "win32"),
             Item("Open log", lambda *_: _open(Path(os.environ.get(
                 "AV_LOG_FILE", Path.home() / ".adjutantvoice" / "server.log")))),
             Item("Open config", lambda *_: _open(Path.home() / ".adjutantvoice" / ".env")),
@@ -219,13 +293,16 @@ class Tray:
         try:
             from adjutantvoice.tray_flyout import Flyout
 
-            self.flyout = Flyout(get_status=lambda: self.status, send=self._send)
+            self.flyout = Flyout(get_status=lambda: self.status, send=self._send,
+                                 start_server=self._restart_server if sys.platform == "win32" else None)
         except Exception:  # no tkinter / no display: menu only
             logger.warning("Volume panel unavailable; left-click will toggle pause", exc_info=True)
             self.flyout = None
         self.icon = pystray.Icon("AdjutantVoice", icon_image(state_of(self.status)),
                                  tooltip(self.status), menu=self._menu())
         threading.Thread(target=self._poll, name="adjutantvoice-tray-poll", daemon=True).start()
+        if self.flyout is not None:
+            _watch_show_requests(self.flyout.request_show)
         if self.flyout is None:
             self.icon.run()
             return
@@ -246,6 +323,9 @@ def _label(h: dict) -> str:
 
 
 def main() -> None:
+    if not claim_single_instance():
+        logger.info("The tray icon is already running; asked it to show its panel.")
+        return
     settings.tray_quit_marker.unlink(missing_ok=True)  # starting again means it's wanted
     Tray(ControlClient(f"http://127.0.0.1:{settings.mcp_port}")).run()
 

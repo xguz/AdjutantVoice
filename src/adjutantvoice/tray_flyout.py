@@ -13,7 +13,7 @@ import sys
 import time
 from typing import Callable, Optional
 
-WIDTH, HEIGHT = 320, 172
+WIDTH, HEIGHT = 320, 214
 MARGIN = 12
 
 LIGHT = {"bg": "#f9f9fb", "fg": "#1d2330", "muted": "#677085", "line": "#e2e5eb",
@@ -64,9 +64,11 @@ def _dark_mode() -> bool:
 
 class Flyout:
     """The panel. ``get_status`` returns the latest player status (or None);
-    ``send(action, body=None)`` posts a control action and returns the new status."""
+    ``send(action, body=None)`` posts a control action and returns the new status;
+    ``start_server()``, if given, starts the server when it isn't reachable."""
 
-    def __init__(self, get_status: Callable[[], Optional[dict]], send: Callable):
+    def __init__(self, get_status: Callable[[], Optional[dict]], send: Callable,
+                 start_server: Optional[Callable[[], None]] = None):
         import tkinter as tk
         from tkinter import ttk
 
@@ -77,7 +79,7 @@ class Flyout:
             except (AttributeError, OSError):
                 pass
 
-        self._get_status, self._send = get_status, send
+        self._get_status, self._send, self._start_server = get_status, send, start_server
         self._requests: "queue.Queue[str]" = queue.Queue()
         self._dragging_until = 0.0
         self._volume_job = None
@@ -130,6 +132,13 @@ class Flyout:
         for b in (self.pause, self.skip, self.mute):
             b.pack(side="left", padx=(0, 6))
 
+        model = ttk.Frame(body, style="Fly.TFrame")
+        model.pack(fill="x", pady=(12, 0))
+        self.model = ttk.Label(model, text="", style="Muted.TLabel")
+        self.model.pack(side="left")
+        self.model_button = ttk.Button(model, text="Free memory", style="Fly.TButton", command=self._model_action)
+        self.model_button.pack(side="right")
+
         root.bind("<Escape>", lambda _e: self.hide())
         root.after(50, self._tick)
 
@@ -137,6 +146,9 @@ class Flyout:
 
     def request_toggle(self) -> None:
         self._requests.put("toggle")
+
+    def request_show(self) -> None:
+        self._requests.put("show")
 
     def request_quit(self) -> None:
         self._requests.put("quit")
@@ -170,7 +182,9 @@ class Flyout:
                 if request == "quit":
                     self.root.destroy()
                     return
-                if self.visible():
+                if request == "show":
+                    self.show()
+                elif self.visible():
                     self.hide()
                 elif time.monotonic() - self._hidden_at > 0.4:
                     # (a click on the tray icon first takes focus and closes the panel;
@@ -195,7 +209,15 @@ class Flyout:
         if not up:
             self.title.configure(text="AdjutantVoice — server not reachable")
             self.now.configure(text="")
+            self.model.configure(text="")
+            self.model_button.configure(text="Start server")
+            self.model_button.state(["!disabled"] if self._start_server else ["disabled"])
             return
+        from adjutantvoice.tray import can_free, model_text
+
+        self.model.configure(text=f"Model: {model_text(status)}")
+        self.model_button.configure(text="Free memory")
+        self.model_button.state(["!disabled"] if can_free(status) else ["disabled"])
         queued = len(status["queue"])
         self.title.configure(text=f"AdjutantVoice — {status['state']}" + (f", {queued} queued" if queued else ""))
         current = status["current"]["text"] if status["current"] else ""
@@ -215,6 +237,14 @@ class Flyout:
         if self._volume_job is not None:
             self.root.after_cancel(self._volume_job)
         self._volume_job = self.root.after(120, lambda: self._send("volume", {"value": pct / 100}))
+
+    def _model_action(self) -> None:
+        if self._get_status() is None:
+            if self._start_server:
+                self._start_server()
+                self.model.configure(text="Starting the server…")
+        else:
+            self._do("free-memory")
 
     def _do(self, action: str) -> None:
         self._send(action)

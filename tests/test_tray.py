@@ -81,6 +81,13 @@ def test_flyout_builds_and_refreshes():
         assert "paused, 1 queued" in f.title.cget("text")
         f._do("skip")
         assert sent == [("skip", None)]
+        assert f.model.cget("text") == "Model: not loaded"
+        assert "disabled" in f.model_button.state()
+        status["model"] = {"loaded": True, "memory_bytes": 2.1 * 2**30, "can_free": True}
+        f._refresh()
+        assert f.model.cget("text") == "Model: loaded, 2.1 GB"
+        f._model_action()
+        assert sent[-1] == ("free-memory", None)
     finally:
         f.root.destroy()
 
@@ -102,5 +109,31 @@ def test_quit_leaves_a_marker_and_starting_removes_it(monkeypatch, tmp_path):
     assert marker.exists() and icon.stopped
 
     monkeypatch.setattr(tray.Tray, "run", lambda self: None)
+    monkeypatch.setattr(tray, "claim_single_instance", lambda: True)
     tray.main()
     assert not marker.exists()
+
+
+def test_model_text_and_can_free():
+    assert tray.model_text(None) == "not loaded"
+    assert tray.model_text(status()) == "not loaded"  # older server without "model"
+    loaded = status(model={"loaded": True, "memory_bytes": 2 * 2**30, "can_free": True})
+    assert tray.model_text(loaded) == "loaded, 2.0 GB" and tray.can_free(loaded)
+    assert not tray.can_free(status(model={"loaded": True, "memory_bytes": None, "can_free": False}))
+
+
+@pytest.mark.skipif(__import__("sys").platform != "win32", reason="Windows named mutex/event")
+def test_second_tray_instance_asks_the_first_to_show(monkeypatch):
+    import threading
+    import uuid
+
+    tag = uuid.uuid4().hex  # don't collide with a real tray running on this machine
+    monkeypatch.setattr(tray, "_MUTEX_NAME", rf"Local\AVTest{tag}")
+    monkeypatch.setattr(tray, "_SHOW_EVENT_NAME", rf"Local\AVTestShow{tag}")
+    monkeypatch.setattr(tray, "_mutex_handle", None)
+    shown = threading.Event()
+
+    assert tray.claim_single_instance() is True
+    tray._watch_show_requests(shown.set)
+    assert tray.claim_single_instance() is False
+    assert shown.wait(5)

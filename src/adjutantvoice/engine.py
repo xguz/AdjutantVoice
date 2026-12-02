@@ -241,6 +241,48 @@ def unload() -> None:
         module.unload()
 
 
+def free_memory() -> bool:
+    """Stop the worker now, as an idle stop would; the next request starts it again.
+
+    Waits for a request in progress to finish first. Returns True if a worker was
+    running. Does nothing in in-process mode (``idle_unload_seconds = 0``).
+    """
+    global _idle_timer
+    if not _use_worker():
+        return False
+    with _lock:
+        if _idle_timer is not None:
+            _idle_timer.cancel()
+            _idle_timer = None
+        running = _conn is not None
+        if running:
+            logger.info("Stopping TTS worker process on request (free memory).")
+            _stop()
+    return running
+
+
+def worker_status() -> dict:
+    """Whether the model is in memory, and roughly how much it uses (bytes; None if unknown).
+
+    ``can_free`` is False in in-process mode, where :func:`free_memory` can't help.
+    """
+    if not _use_worker():
+        return {"loaded": is_loaded(), "memory_bytes": None, "can_free": False}
+    proc = _proc  # read once: may be cleared by another thread
+    if proc is None or _conn is None:
+        return {"loaded": False, "memory_bytes": None, "can_free": True}
+    memory = None
+    try:
+        import psutil
+
+        # On Windows a venv's python.exe is a launcher stub; the real worker is its child.
+        root = psutil.Process(proc.pid)
+        memory = sum(p.memory_info().rss for p in [root, *root.children(recursive=True)])
+    except Exception:  # psutil missing, or the process just exited
+        pass
+    return {"loaded": True, "memory_bytes": memory, "can_free": True}
+
+
 def is_loaded() -> bool:
     """True once :func:`load` has run — the worker may be idle-stopped."""
     if _use_worker():

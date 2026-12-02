@@ -54,6 +54,10 @@ CONTROL_PAGE = """<!doctype html>
     </div>
   </div>
   <div class="card vol">
+    <span id="model">Model: not loaded</span>
+    <button id="free">Free memory</button>
+  </div>
+  <div class="card vol">
     <label for="volume">Volume</label>
     <input type="range" id="volume" min="0" max="100" step="1" value="100">
     <span id="volval">100%</span>
@@ -81,8 +85,10 @@ function render(s) {
   $("state").textContent = s ? state + (s.queue.length ? ` · ${s.queue.length} queued` : "") : "Server not reachable";
   $("state").className = s ? "state" : "state error";
   $("now").textContent = s && s.current ? "“" + s.current.text + "”" : "";
-  for (const id of ["toggle", "skip", "clear", "mute", "volume"]) $(id).disabled = !s;
+  for (const id of ["toggle", "skip", "clear", "mute", "volume", "free"]) $(id).disabled = !s;
+  $("model").textContent = "Model: " + (s ? modelText(s.model) : "unknown");
   if (!s) return;
+  $("free").disabled = !(s.model && s.model.loaded && s.model.can_free);
   $("toggle").textContent = s.paused ? "Resume" : "Pause";
   $("mute").textContent = s.muted ? "Unmute" : "Mute";
   $("skip").disabled = !s.current;
@@ -101,6 +107,11 @@ function render(s) {
   }
 }
 
+function modelText(m) {
+  if (!m || !m.loaded) return "not loaded (starts with the next message)";
+  return "loaded" + (m.memory_bytes ? ` · ${(m.memory_bytes / 2 ** 30).toFixed(1)} GB` : "");
+}
+
 async function poll() {
   try { const r = await fetch("/control/status"); render(r.ok ? await r.json() : null); }
   catch { render(null); }
@@ -110,6 +121,7 @@ $("toggle").onclick = () => post("toggle");
 $("skip").onclick = () => post("skip");
 $("clear").onclick = () => post("clear");
 $("mute").onclick = () => post("toggle-mute");
+$("free").onclick = () => post("free-memory");
 $("volume").oninput = () => {
   dragging = true; $("volval").textContent = $("volume").value + "%";
   clearTimeout(volTimer);

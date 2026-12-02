@@ -175,3 +175,15 @@ def test_fill_reports_clips_ahead(player):
     speak(player, 1)
     c = player.reserve("2")
     assert player.fill(c, clip(2), RATE) == 1
+
+
+def test_server_can_start_paused(tmp_settings, monkeypatch):
+    from adjutantvoice import player as player_module
+
+    monkeypatch.setattr(player_module, "_player", None)
+    monkeypatch.setattr(tmp_settings, "start_paused", True)
+    p = player_module.get_player()
+    try:
+        assert p.paused is True and p.status()["state"] == "paused"
+    finally:
+        monkeypatch.setattr(player_module, "_player", None)

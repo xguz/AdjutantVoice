@@ -173,6 +173,23 @@ def test_control_actions_change_the_player(control, player):
     assert player.muted is True
 
 
+def test_control_status_reports_the_model(control, monkeypatch):
+    monkeypatch.setattr(mcp_module.engine, "worker_status",
+                        lambda: {"loaded": True, "memory_bytes": 2 * 2**30, "can_free": True})
+    assert control.get("/control/status").json()["model"]["loaded"] is True
+
+
+def test_control_free_memory_stops_the_worker(control, monkeypatch):
+    calls = []
+    monkeypatch.setattr(mcp_module.engine, "free_memory", lambda: calls.append(1) or True)
+    monkeypatch.setattr(mcp_module.engine, "worker_status",
+                        lambda: {"loaded": not calls, "memory_bytes": None, "can_free": True})
+    r = control.post("/control/free-memory", headers=OK)
+    assert r.status_code == 200 and calls == [1]
+    assert r.json()["model"]["loaded"] is False
+    assert control.post("/control/free-memory").status_code == 403  # header still required
+
+
 def test_control_post_requires_header(control, player):
     r = control.post("/control/pause")
     assert r.status_code == 403

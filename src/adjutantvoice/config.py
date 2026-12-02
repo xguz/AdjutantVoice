@@ -68,6 +68,7 @@ class Settings(BaseSettings):
     # MCP output
     tts_output_dir: Path = Path("tts_output")
     speak_gap_seconds: float = 2.0      # pause between back-to-back tts_speak clips
+    start_paused: bool = False          # server starts with playback paused (messages queue up)
     # Remembered player settings (volume, mute) for tts_speak playback.
     player_state_path: Path = Path.home() / ".adjutantvoice" / "player_state.json"
     # Windows scheduled task the tray's "Restart server" restarts (see adjutantvoice-windows).
